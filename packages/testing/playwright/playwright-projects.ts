@@ -103,5 +103,21 @@ export function getProjects(): Project[] {
 		},
 	});
 
+	// Visual regression testing project (RFC-0005)
+	// These tests capture and compare screenshots to detect visual changes
+	projects.push({
+		name: 'visual-regression',
+		testDir: './tests/visual-regression',
+		testMatch: /.*\.visual\.spec\.ts/,
+		fullyParallel: true,
+		retries: 0, // Visual tests shouldn't retry as differences are intentional
+		use: {
+			// Consistent environment for visual tests to ensure reproducible screenshots
+			deviceScaleFactor: 1,
+			hasTouch: false,
+			viewport: { width: 1536, height: 960 }, // Standard viewport for consistency
+		},
+	});
+
 	return projects;
 }
