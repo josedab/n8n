@@ -29,6 +29,7 @@ import { useCalloutHelpers } from '@/app/composables/useCalloutHelpers';
 import { useRecentResources } from '@/features/shared/commandBar/composables/useRecentResources';
 import { useEnvFeatureFlag } from '@/features/shared/envFeatureFlag/useEnvFeatureFlag';
 import { usePostHog } from '@/app/stores/posthog.store';
+import { chunkPreloader, defaultPreloadMap } from '@/app/utils/ChunkPreloader';
 
 const ChangePasswordView = async () =>
 	await import('@/features/core/auth/views/ChangePasswordView.vue');
@@ -1043,6 +1044,17 @@ router.afterEach((to, from) => {
 
 		const { trackResourceOpened } = useRecentResources();
 		trackResourceOpened(to);
+
+		/**
+		 * Preload chunks for likely next navigations
+		 * This improves perceived performance by loading chunks during idle time
+		 */
+		try {
+			chunkPreloader.preloadBasedOnRoute(to.path, defaultPreloadMap);
+		} catch (error) {
+			// Silently fail preloading - it's a performance optimization, not critical
+			console.debug('Chunk preloading failed:', error);
+		}
 	} catch (failure) {
 		if (isNavigationFailure(failure)) {
 			console.log(failure);
