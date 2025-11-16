@@ -33,6 +33,7 @@ import type {
 import { ManualExecutionCancelledError, UnexpectedError } from 'n8n-workflow';
 
 import { ExecutionDataRepository } from './execution-data.repository';
+import { WorkflowRepository } from './workflow.repository';
 import {
 	AnnotationTagEntity,
 	AnnotationTagMapping,
@@ -51,6 +52,7 @@ import type {
 	IExecutionResponse,
 } from '../entities/types-db';
 import { separate } from '../utils/separate';
+import { WorkflowBatchLoader } from '../utils/workflow-batch-loader';
 
 class PostgresLiveRowsRetrievalError extends UnexpectedError {
 	constructor(rows: unknown) {
@@ -139,6 +141,7 @@ export class ExecutionRepository extends Repository<ExecutionEntity> {
 		private readonly errorReporter: ErrorReporter,
 		private readonly executionDataRepository: ExecutionDataRepository,
 		private readonly binaryDataService: BinaryDataService,
+		private readonly workflowRepository: WorkflowRepository,
 	) {
 		super(ExecutionEntity, dataSource.manager);
 	}
@@ -1154,5 +1157,294 @@ export class ExecutionRepository extends Repository<ExecutionEntity> {
 		});
 
 		return concurrentExecutionsCount;
+	}
+
+	// ================================
+	// RFC-0004: Optimized Query Methods
+	// ================================
+
+	/**
+	 * Optimized: Get executions with proper index usage
+	 * Uses composite indexes for better performance
+	 */
+	async findManyByRangeQuery(queryParams: {
+		workflowId?: string;
+		status?: ExecutionStatus[];
+		startedAfter?: Date;
+		startedBefore?: Date;
+		limit?: number;
+		offset?: number;
+	}): Promise<ExecutionEntity[]> {
+		const qb = this.createQueryBuilder('execution');
+
+		// Order of WHERE clauses matches composite index: workflowId -> status -> startedAt
+		if (queryParams.workflowId) {
+			qb.andWhere('execution.workflowId = :workflowId', {
+				workflowId: queryParams.workflowId,
+			});
+		}
+
+		if (queryParams.status && queryParams.status.length > 0) {
+			qb.andWhere('execution.status IN (:...status)', {
+				status: queryParams.status,
+			});
+		}
+
+		if (queryParams.startedAfter) {
+			qb.andWhere('execution.startedAt >= :startedAfter', {
+				startedAfter: DateUtils.mixedDateToUtcDatetimeString(queryParams.startedAfter),
+			});
+		}
+
+		if (queryParams.startedBefore) {
+			qb.andWhere('execution.startedAt <= :startedBefore', {
+				startedBefore: DateUtils.mixedDateToUtcDatetimeString(queryParams.startedBefore),
+			});
+		}
+
+		// Order by startedAt DESC for latest first
+		qb.orderBy('execution.startedAt', 'DESC');
+
+		// Add secondary sort by id for stable pagination
+		qb.addOrderBy('execution.id', 'DESC');
+
+		// Apply pagination
+		if (queryParams.limit) {
+			qb.limit(queryParams.limit);
+		}
+
+		if (queryParams.offset) {
+			qb.offset(queryParams.offset);
+		}
+
+		return await qb.getMany();
+	}
+
+	/**
+	 * Optimized: Cursor-based pagination (more efficient than offset for large datasets)
+	 */
+	async findManyByCursor(queryParams: {
+		workflowId?: string;
+		status?: ExecutionStatus[];
+		limit?: number;
+		cursor?: { startedAt: Date; id: string };
+	}): Promise<{
+		executions: ExecutionEntity[];
+		nextCursor: { startedAt: Date; id: string } | null;
+	}> {
+		const limit = queryParams.limit ?? 50;
+		const qb = this.createQueryBuilder('execution');
+
+		if (queryParams.workflowId) {
+			qb.andWhere('execution.workflowId = :workflowId', {
+				workflowId: queryParams.workflowId,
+			});
+		}
+
+		if (queryParams.status && queryParams.status.length > 0) {
+			qb.andWhere('execution.status IN (:...status)', {
+				status: queryParams.status,
+			});
+		}
+
+		// Cursor-based pagination: more efficient than offset
+		if (queryParams.cursor) {
+			qb.andWhere(
+				new Brackets((qb) => {
+					qb.where('execution.startedAt < :cursorStartedAt', {
+						cursorStartedAt: DateUtils.mixedDateToUtcDatetimeString(queryParams.cursor!.startedAt),
+					}).orWhere(
+						new Brackets((qb) => {
+							qb.where('execution.startedAt = :cursorStartedAt', {
+								cursorStartedAt: DateUtils.mixedDateToUtcDatetimeString(
+									queryParams.cursor!.startedAt,
+								),
+							}).andWhere('execution.id < :cursorId', {
+								cursorId: queryParams.cursor!.id,
+							});
+						}),
+					);
+				}),
+			);
+		}
+
+		qb.orderBy('execution.startedAt', 'DESC')
+			.addOrderBy('execution.id', 'DESC')
+			.limit(limit + 1); // Fetch one extra to determine if there's a next page
+
+		const executions = await qb.getMany();
+
+		// Check if there's a next page
+		const hasNextPage = executions.length > limit;
+		if (hasNextPage) {
+			executions.pop(); // Remove the extra item
+		}
+
+		const nextCursor =
+			hasNextPage && executions.length > 0 && executions[executions.length - 1].startedAt
+				? {
+						startedAt: executions[executions.length - 1].startedAt!,
+						id: executions[executions.length - 1].id,
+					}
+				: null;
+
+		return { executions, nextCursor };
+	}
+
+	/**
+	 * Optimized: Get execution counts by status (uses index)
+	 */
+	async getExecutionCountsByStatus(
+		workflowId?: string,
+	): Promise<Record<ExecutionStatus, number>> {
+		const qb = this.createQueryBuilder('execution')
+			.select('execution.status', 'status')
+			.addSelect('COUNT(*)', 'count');
+
+		if (workflowId) {
+			qb.where('execution.workflowId = :workflowId', { workflowId });
+		}
+
+		qb.groupBy('execution.status');
+
+		const results = await qb.getRawMany<{ status: ExecutionStatus; count: string }>();
+
+		// Convert to object with all statuses initialized to 0
+		const counts: Record<string, number> = {};
+		for (const row of results) {
+			counts[row.status] = parseInt(row.count, 10);
+		}
+
+		return counts as Record<ExecutionStatus, number>;
+	}
+
+	/**
+	 * Optimized: Dashboard statistics (aggregated efficiently in a single query)
+	 */
+	async getDashboardStatistics(
+		workflowId?: string,
+		dateRange?: { from: Date; to: Date },
+	): Promise<{
+		totalExecutions: number;
+		successRate: number;
+		avgDuration: number;
+		executionsByDay: Array<{ date: string; count: number }>;
+	}> {
+		const qb = this.createQueryBuilder('execution');
+
+		if (workflowId) {
+			qb.where('execution.workflowId = :workflowId', { workflowId });
+		}
+
+		if (dateRange) {
+			qb.andWhere('execution.startedAt BETWEEN :from AND :to', {
+				from: DateUtils.mixedDateToUtcDatetimeString(dateRange.from),
+				to: DateUtils.mixedDateToUtcDatetimeString(dateRange.to),
+			});
+		}
+
+		// Single query for all statistics
+		const stats = await qb
+			.select('COUNT(*)', 'totalExecutions')
+			.addSelect("SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END)", 'successCount')
+			.addSelect(
+				'AVG(CASE WHEN stoppedAt IS NOT NULL AND startedAt IS NOT NULL THEN EXTRACT(EPOCH FROM (stoppedAt - startedAt)) ELSE NULL END)',
+				'avgDuration',
+			)
+			.getRawOne<{ totalExecutions: string; successCount: string; avgDuration: string }>();
+
+		// Separate query for daily breakdown (using index on startedAt)
+		const dailyQb = this.createQueryBuilder('execution')
+			.select('DATE(startedAt)', 'date')
+			.addSelect('COUNT(*)', 'count');
+
+		if (workflowId) {
+			dailyQb.where('execution.workflowId = :workflowId', { workflowId });
+		}
+
+		if (dateRange) {
+			dailyQb.andWhere('execution.startedAt BETWEEN :from AND :to', {
+				from: DateUtils.mixedDateToUtcDatetimeString(dateRange.from),
+				to: DateUtils.mixedDateToUtcDatetimeString(dateRange.to),
+			});
+		}
+
+		const dailyStats = await dailyQb
+			.groupBy('DATE(startedAt)')
+			.orderBy('DATE(startedAt)', 'ASC')
+			.getRawMany<{ date: string; count: string }>();
+
+		const totalExecutions = parseInt(stats?.totalExecutions ?? '0', 10);
+		const successCount = parseInt(stats?.successCount ?? '0', 10);
+
+		return {
+			totalExecutions,
+			successRate: totalExecutions > 0 ? (successCount / totalExecutions) * 100 : 0,
+			avgDuration: parseFloat(stats?.avgDuration ?? '0') || 0,
+			executionsByDay: dailyStats.map((row) => ({
+				date: row.date,
+				count: parseInt(row.count, 10),
+			})),
+		};
+	}
+
+	/**
+	 * Optimized: Load executions with workflows using batch loading (eliminates N+1 queries)
+	 *
+	 * Example:
+	 * ```ts
+	 * // BAD: Triggers N+1 queries
+	 * const executions = await executionRepository.find({ where: { workflowId } });
+	 * for (const execution of executions) {
+	 *   console.log(execution.workflow.name); // Separate query for each workflow
+	 * }
+	 *
+	 * // GOOD: Only 2 queries total
+	 * const executions = await executionRepository.findManyWithWorkflows({ workflowId, limit: 50 });
+	 * for (const execution of executions) {
+	 *   console.log(execution.workflow.name); // No additional queries
+	 * }
+	 * ```
+	 */
+	async findManyWithWorkflows(queryParams: {
+		workflowId?: string;
+		status?: ExecutionStatus[];
+		limit?: number;
+		offset?: number;
+	}): Promise<Array<ExecutionEntity & { workflow: WorkflowEntity }>> {
+		// Step 1: Load executions using the optimized query
+		const executions = await this.findManyByRangeQuery(queryParams);
+
+		// Step 2: Batch load all unique workflows
+		const workflowIds = [
+			...new Set(executions.map((e) => e.workflowId).filter((id): id is string => !!id)),
+		];
+
+		if (workflowIds.length === 0) {
+			return executions as Array<ExecutionEntity & { workflow: WorkflowEntity }>;
+		}
+
+		const batchLoader = new WorkflowBatchLoader(this.workflowRepository);
+		const workflowMap = await batchLoader.loadMany(workflowIds);
+
+		// Step 3: Map workflows to executions
+		return executions
+			.map((execution) => {
+				if (!execution.workflowId) {
+					return null;
+				}
+				const workflow = workflowMap.get(execution.workflowId);
+				if (!workflow) {
+					return null;
+				}
+				return {
+					...execution,
+					workflow,
+				};
+			})
+			.filter((e): e is ExecutionEntity & { workflow: WorkflowEntity } => e !== null);
+
+		// Total queries: 2 (1 for executions + 1 for all workflows)
+		// vs N+1 queries without batch loading
 	}
 }

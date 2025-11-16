@@ -26,6 +26,13 @@ import { idStringifier } from '../utils/transformers';
 @Index(['finished', 'id'])
 @Index(['workflowId', 'finished', 'id'])
 @Index(['workflowId', 'waitTill', 'id'])
+// RFC-0004: Performance indexes for common query patterns
+@Index(['status', 'startedAt'], { name: 'IDX_execution_status_started' })
+@Index(['workflowId', 'status', 'startedAt'], { name: 'IDX_execution_workflow_status_started' })
+@Index(['createdAt', 'id'], { name: 'IDX_execution_created_id' })
+@Index(['mode', 'status'], { name: 'IDX_execution_mode_status' })
+@Index(['status', 'stoppedAt'], { name: 'IDX_execution_status_stopped' })
+@Index(['workflowId', 'createdAt'], { name: 'IDX_execution_workflow_created' })
 export class ExecutionEntity {
 	@Generated()
 	@PrimaryColumn({ transformer: idStringifier })
